@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import {
+  generateSecureRandomPassword,
+  resolveWelcomeTargetForCategory,
+  sendStaffWelcomeEmail
+} from '@/lib/email';
 
 export async function POST(request: Request) {
   try {
@@ -227,18 +232,22 @@ export async function POST(request: Request) {
       }, { status: 200 });
     }
 
-    // Si se habilita can_access_admin o se solicita asignar/resetear contraseña temporal
-    let assignedTempPassword: string | null = null;
+    // Si se habilita can_access_admin o se solicita resetear acceso
+    let welcomeEmailSent = false;
     if (targetEmail && (updatePayload.can_access_admin === true || body.tempPassword || body.resetTempPassword)) {
       const cleanEmail = String(targetEmail).trim().toLowerCase();
-      const desiredPass = body.tempPassword ? String(body.tempPassword) : 'Valentes2026!';
+      const desiredPass = body.tempPassword ? String(body.tempPassword) : generateSecureRandomPassword();
       const forceReset = Boolean(body.tempPassword || body.resetTempPassword);
 
-      const { data: usersList, error: listErr } = await supabase.auth.admin.listUsers();
+      const { data: usersList, error: listErr } = await supabase.auth.admin.listUsers({
+        page: 1,
+        perPage: 1000
+      });
       const existingAuthUser = !listErr
         ? usersList?.users?.find((u) => u.email?.toLowerCase() === cleanEmail)
         : null;
 
+      let shouldSendWelcome = false;
       if (!existingAuthUser) {
         const { error: createAuthErr } = await supabase.auth.admin.createUser({
           email: cleanEmail,
@@ -246,11 +255,11 @@ export async function POST(request: Request) {
           email_confirm: true,
           user_metadata: {
             require_password_change: true,
-            firstName: updatePayload.name || 'Profesional'
+            firstName: updatePayload.name || updatedRecord?.name || 'Profesional'
           }
         });
         if (!createAuthErr) {
-          assignedTempPassword = desiredPass;
+          shouldSendWelcome = true;
         } else {
           console.error('[update-specialist] Error creating Auth user:', createAuthErr);
         }
@@ -264,9 +273,48 @@ export async function POST(request: Request) {
           }
         });
         if (!updateAuthErr) {
-          assignedTempPassword = desiredPass;
+          shouldSendWelcome = true;
         } else {
           console.error('[update-specialist] Error updating Auth user password:', updateAuthErr);
+        }
+      }
+
+      if (shouldSendWelcome) {
+        try {
+          const { data: fullSpec } = await supabase
+            .from('specialists')
+            .select('name, role, assigned_agendas')
+            .eq('id', updatedRecord?.id || specialistId)
+            .maybeSingle();
+
+          const assignedAgendas: string[] = Array.isArray(fullSpec?.assigned_agendas)
+            ? fullSpec.assigned_agendas
+            : Array.isArray(updatePayload.assigned_agendas)
+              ? updatePayload.assigned_agendas
+              : ['barberia'];
+
+          const { origin, brand } = resolveWelcomeTargetForCategory(assignedAgendas[0], request);
+          const { data: linkData, error: linkErr } = await supabase.auth.admin.generateLink({
+            type: 'recovery',
+            email: cleanEmail,
+            options: { redirectTo: `${origin}/admin` }
+          });
+
+          const tokenHash = !linkErr ? linkData?.properties?.hashed_token : null;
+          if (tokenHash) {
+            const activationLink = `${origin}/admin?recovery_token=${encodeURIComponent(tokenHash)}&mode=welcome`;
+            await sendStaffWelcomeEmail({
+              email: cleanEmail,
+              recipientName: fullSpec?.name || updatedRecord?.name || 'Profesional',
+              role: fullSpec?.role || updatePayload.role,
+              assignedAgendas,
+              activationLink,
+              brand
+            });
+            welcomeEmailSent = true;
+          }
+        } catch (emailErr) {
+          console.error('[update-specialist] Error enviando correo de bienvenida:', emailErr);
         }
       }
     }
@@ -276,7 +324,8 @@ export async function POST(request: Request) {
       updated: true,
       specialist: updatedRecord,
       imageUrl: uploadedPublicUrl || updatePayload.image_url || null,
-      tempPassword: assignedTempPassword
+      tempPassword: null,
+      welcomeEmailSent
     });
   } catch (error: any) {
     console.error('[update-specialist] Unexpected error:', error);

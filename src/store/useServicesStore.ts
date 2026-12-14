@@ -65,7 +65,13 @@ interface ServicesStore {
       createAuthUser?: boolean;
       accessRequestId?: number | string;
     }
-  ) => Promise<{ id: string; tempPassword: string | null; updatedServiceIds: string[] }>;
+  ) => Promise<{
+    id: string;
+    tempPassword: string | null;
+    welcomeEmailSent: boolean;
+    welcomeEmailError?: string;
+    updatedServiceIds: string[];
+  }>;
   updateSpecialist: (category: string, specialistId: string, updatedFields: Partial<Specialist>) => Promise<void>;
   deleteSpecialist: (category: string, specialistId: string) => Promise<void>;
 }
@@ -353,6 +359,8 @@ export const useServicesStore = create<ServicesStore>((set, get) => ({
     try {
       let finalId = id;
       let tempPassword: string | null = null;
+      let welcomeEmailSent = false;
+      let welcomeEmailError: string | undefined;
       let updatedServiceIds: string[] = [];
       let apiSuccess = false;
 
@@ -375,6 +383,8 @@ export const useServicesStore = create<ServicesStore>((set, get) => ({
         if (res.ok && data.success) {
           finalId = data.id || id;
           tempPassword = data.tempPassword || null;
+          welcomeEmailSent = Boolean(data.welcomeEmailSent);
+          welcomeEmailError = data.welcomeEmailError || undefined;
           updatedServiceIds = Array.isArray(data.updatedServiceIds) ? data.updatedServiceIds : [];
           apiSuccess = true;
         } else if (res.status >= 400 && res.status < 500) {
@@ -400,6 +410,8 @@ export const useServicesStore = create<ServicesStore>((set, get) => ({
         const actionResult = await addSpecialistAction(category, id, specialist, options);
         finalId = actionResult.id || id;
         tempPassword = actionResult.tempPassword || null;
+        welcomeEmailSent = Boolean(actionResult.welcomeEmailSent);
+        welcomeEmailError = actionResult.welcomeEmailError;
         updatedServiceIds = actionResult.updatedServiceIds || [];
       }
 
@@ -446,7 +458,7 @@ export const useServicesStore = create<ServicesStore>((set, get) => ({
         console.warn('[addSpecialist] No se pudo refrescar horarios automáticamente:', schedErr);
       }
 
-      return { id: finalId, tempPassword, updatedServiceIds };
+      return { id: finalId, tempPassword, welcomeEmailSent, welcomeEmailError, updatedServiceIds };
     } catch (err: any) {
       console.error('Error adding specialist:', err);
       throw err;

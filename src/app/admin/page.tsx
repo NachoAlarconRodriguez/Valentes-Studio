@@ -576,8 +576,15 @@ export default function AdminPage() {
   // Access Requests and Approval State
   const [pendingRequests, setPendingRequests] = useState<any[]>([]);
   const [requestToApprove, setRequestToApprove] = useState<any | null>(null);
-  const [approvedCredentials, setApprovedCredentials] = useState<{ email: string; tempPass: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [approvedCredentials, setApprovedCredentials] = useState<{
+    specialistId?: string;
+    name?: string;
+    email: string;
+    welcomeEmailSent: boolean;
+    welcomeEmailError?: string;
+  } | null>(null);
+  const [resendingInviteId, setResendingInviteId] = useState<string | null>(null);
+  const [isWelcomeActivation, setIsWelcomeActivation] = useState(false);
   const [requirePasswordChange, setRequirePasswordChange] = useState(false);
   const [forceNewPassword, setForceNewPassword] = useState('');
   const [forceConfirmPassword, setForceConfirmPassword] = useState('');
@@ -682,20 +689,68 @@ export default function AdminPage() {
       });
 
       setRequestToApprove(null);
-      if (result?.tempPassword) {
-        setApprovedCredentials({
-          email: email.trim(),
-          tempPass: result.tempPassword
-        });
-      }
+      setApprovedCredentials({
+        specialistId: result?.id,
+        name: `${first_name} ${last_name}`.trim(),
+        email: email.trim().toLowerCase(),
+        welcomeEmailSent: Boolean(result?.welcomeEmailSent),
+        welcomeEmailError: result?.welcomeEmailError
+      });
 
       fetchPendingRequests();
-      triggerNotification(`Solicitud de ${first_name} aprobada con éxito.`);
+      triggerNotification(
+        result?.welcomeEmailSent
+          ? `Solicitud de ${first_name} aprobada e invitación enviada a ${email.trim()}.`
+          : `Solicitud de ${first_name} aprobada. Puedes reenviar el correo de activación desde el aviso.`
+      );
     } catch (err: any) {
       console.error('Error in approving access request:', err);
       triggerNotification(err?.message || 'Ocurrió un error al procesar la aprobación.');
     } finally {
       setApprovalLoading(false);
+    }
+  };
+
+  const handleResendStaffWelcomeEmail = async (target: {
+    specialistId?: string;
+    email: string;
+    name?: string;
+  }) => {
+    const trackingKey = target.specialistId || target.email;
+    try {
+      setResendingInviteId(trackingKey);
+      const res = await fetch('/api/auth/send-welcome', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          specialistId: target.specialistId,
+          email: target.email
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        triggerNotification(`Error: ${data.error || 'No se pudo reenviar el correo de activación.'}`);
+        return false;
+      }
+
+      triggerNotification(
+        data.message || `Correo de activación reenviado a ${target.email}.`
+      );
+      if (approvedCredentials && approvedCredentials.email.toLowerCase() === target.email.toLowerCase()) {
+        setApprovedCredentials({
+          ...approvedCredentials,
+          welcomeEmailSent: true,
+          welcomeEmailError: undefined
+        });
+      }
+      return true;
+    } catch (err) {
+      console.error('Error resending staff welcome email:', err);
+      triggerNotification('Error al conectar con el servidor para reenviar la invitación.');
+      return false;
+    } finally {
+      setResendingInviteId(null);
     }
   };
 
@@ -972,13 +1027,20 @@ export default function AdminPage() {
             serviceIdsToAssign: staffFormServices,
             createAuthUser: staffFormCanAccessAdmin
           });
-          if (result?.tempPassword) {
+          if (staffFormCanAccessAdmin) {
             setApprovedCredentials({
+              specialistId: result?.id,
+              name: staffFormName.trim(),
               email: staffFormEmail.trim().toLowerCase(),
-              tempPass: result.tempPassword
+              welcomeEmailSent: Boolean(result?.welcomeEmailSent),
+              welcomeEmailError: result?.welcomeEmailError
             });
           }
-          triggerNotification(`Profesional "${staffFormName}" creado con éxito.`);
+          triggerNotification(
+            staffFormCanAccessAdmin && result?.welcomeEmailSent
+              ? `Profesional "${staffFormName}" creado e invitación enviada a su correo.`
+              : `Profesional "${staffFormName}" creado con éxito.`
+          );
         } catch (err: any) {
           console.error('Error adding specialist:', err);
           triggerNotification(err?.message || 'Error al guardar el nuevo profesional en la base de datos.');
@@ -1414,8 +1476,10 @@ export default function AdminPage() {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const tokenFromUrl = params.get('recovery_token');
+      const modeFromUrl = params.get('mode');
       if (tokenFromUrl) {
         setRecoveryToken(tokenFromUrl);
+        setIsWelcomeActivation(modeFromUrl === 'welcome');
         setIsRecoveryMode(true);
         setRecoverySessionVerified(false);
         setRecoveryTokenInvalid(false);
@@ -1645,6 +1709,7 @@ export default function AdminPage() {
     setRecoveryConfirmPassword('');
     setRecoveryError(null);
     setRecoveryTokenInvalid(false);
+    setIsWelcomeActivation(false);
     setIsRecoveryMode(false);
     setAuthView(targetView);
   };
@@ -1681,7 +1746,7 @@ export default function AdminPage() {
         if (otpError) {
           console.error('Error verificando token de recuperación:', otpError);
           setRecoveryTokenInvalid(true);
-          setRecoveryError('Este enlace de recuperación expiró o ya fue utilizado. Solicita uno nuevo.');
+          setRecoveryError('Este enlace expiró o ya fue utilizado. Solicita uno nuevo.');
           return;
         }
 
@@ -1704,6 +1769,7 @@ export default function AdminPage() {
         window.history.replaceState({}, '', '/admin');
       }
 
+      const wasWelcomeActivation = isWelcomeActivation;
       const resolvedUser = updatedData?.user || (await supabase.auth.getUser()).data?.user;
       setRequirePasswordChange(false);
 
@@ -1717,11 +1783,14 @@ export default function AdminPage() {
       setRecoveryConfirmPassword('');
       setRecoveryError(null);
       setRecoveryTokenInvalid(false);
+      setIsWelcomeActivation(false);
       setIsRecoveryMode(false);
 
       if (hydrated.ok) {
         triggerNotification(
-          `Contraseña actualizada con éxito. Bienvenido${hydrated.name ? `, ${hydrated.name}` : ''}.`
+          wasWelcomeActivation
+            ? `¡Cuenta activada con éxito! Bienvenido${hydrated.name ? `, ${hydrated.name}` : ''}.`
+            : `Contraseña actualizada con éxito. Bienvenido${hydrated.name ? `, ${hydrated.name}` : ''}.`
         );
       } else {
         setAuthView('login');
@@ -3253,14 +3322,18 @@ export default function AdminPage() {
           className="w-full max-w-md bg-[#121212]/75 backdrop-blur-xl border border-gold/15 rounded-[32px] p-8 md:p-10 shadow-2xl relative z-10 text-center space-y-8"
         >
           <div className="space-y-2">
-            <span className="text-[9px] uppercase tracking-[0.4em] text-gold font-semibold block">CONSOLA DE CONTROL</span>
+            <span className="text-[9px] uppercase tracking-[0.4em] text-gold font-semibold block">
+              {isWelcomeActivation ? 'BIENVENIDO AL EQUIPO' : 'CONSOLA DE CONTROL'}
+            </span>
             <h1 className="font-serif text-2xl md:text-3xl font-bold tracking-[0.15em] md:tracking-[0.2em] text-white">
-              NUEVA CONTRASEÑA
+              {isWelcomeActivation ? 'ACTIVA TU CUENTA' : 'NUEVA CONTRASEÑA'}
             </h1>
             <p className="text-xs text-text-secondary font-light max-w-[300px] mx-auto leading-relaxed">
               {recoveryTokenInvalid
-                ? 'Este enlace de recuperación expiró o ya fue utilizado.'
-                : 'Define una nueva contraseña para recuperar el acceso a tu panel.'}
+                ? 'Este enlace expiró o ya fue utilizado.'
+                : isWelcomeActivation
+                  ? 'Crea tu contraseña personal para ingresar directamente a tu agenda.'
+                  : 'Define una nueva contraseña para recuperar el acceso a tu panel.'}
             </p>
           </div>
 
@@ -3347,7 +3420,13 @@ export default function AdminPage() {
                 className="w-full mt-6 py-4 rounded-full bg-gold hover:bg-gold/90 text-black font-bold uppercase tracking-widest text-xs transition-all duration-300 hover:scale-[1.02] active:scale-95 shadow-lg shadow-gold/5 flex items-center justify-center space-x-2 disabled:opacity-50 cursor-pointer"
               >
                 <CheckCircle size={14} />
-                <span>{recoveryLoading ? 'Guardando...' : 'Guardar y Entrar al Panel'}</span>
+                <span>
+                  {recoveryLoading
+                    ? 'Guardando...'
+                    : isWelcomeActivation
+                      ? 'Crear Contraseña y Entrar'
+                      : 'Guardar y Entrar al Panel'}
+                </span>
               </button>
 
               <button
@@ -9078,6 +9157,32 @@ export default function AdminPage() {
                               >
                                 <Undo2 size={12} />
                               </button>
+                              {currentUser?.profileType === 'admin' && staff.isActive !== false && staff.canAccessAdmin !== false && staff.email && (
+                                <button
+                                  disabled={resendingInviteId === staff.id}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmModal({
+                                      isOpen: true,
+                                      title: '¿Reenviar correo de activación?',
+                                      message: `Se enviará un nuevo correo a ${staff.email} con un enlace válido por 1 hora para que ${staff.name} pueda crear o restablecer su contraseña de acceso.`,
+                                      confirmText: 'Enviar Invitación',
+                                      confirmBtnClass: 'bg-gold hover:bg-gold/90 text-black shadow-gold/10',
+                                      onConfirm: () => {
+                                        handleResendStaffWelcomeEmail({
+                                          specialistId: staff.id,
+                                          email: staff.email,
+                                          name: staff.name
+                                        });
+                                      }
+                                    });
+                                  }}
+                                  className="p-2 rounded-xl bg-gold/10 hover:bg-gold/20 text-gold border border-gold/20 transition-colors cursor-pointer disabled:opacity-40"
+                                  title="Reenviar correo de activación / acceso"
+                                >
+                                  <Mail size={12} />
+                                </button>
+                              )}
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -11235,7 +11340,7 @@ export default function AdminPage() {
         )}
       </AnimatePresence>
 
-      {/* GENERATED CREDENTIALS POPUP */}
+      {/* STAFF WELCOME INVITATION POPUP */}
       <AnimatePresence>
         {approvedCredentials && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -11254,60 +11359,84 @@ export default function AdminPage() {
               className="relative w-full max-w-sm bg-[#0c0c0c] border border-white/10 rounded-[32px] p-8 shadow-2xl z-10 text-left space-y-6"
             >
               <div className="space-y-3 text-center">
-                <div className="w-12 h-12 rounded-full bg-gold/10 border border-gold/30 flex items-center justify-center text-gold mx-auto shadow-[0_4px_15px_rgba(198,155,60,0.15)]">
-                  <UserCheck size={20} />
+                <div
+                  className={`w-12 h-12 rounded-full flex items-center justify-center mx-auto border ${
+                    approvedCredentials.welcomeEmailSent
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 shadow-[0_4px_15px_rgba(16,185,129,0.15)]'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-400 shadow-[0_4px_15px_rgba(245,158,11,0.15)]'
+                  }`}
+                >
+                  {approvedCredentials.welcomeEmailSent ? <Mail size={20} /> : <AlertTriangle size={20} />}
                 </div>
-                <h3 className="font-serif text-lg text-white font-medium">Credenciales Generadas</h3>
-                <p className="text-xs text-text-secondary font-light">
-                  Se ha generado un acceso administrativo temporal para el usuario. Copia estas credenciales para entregárselas de forma segura.
+                <h3 className="font-serif text-lg text-white font-medium">
+                  {approvedCredentials.welcomeEmailSent
+                    ? 'Invitación de Acceso Enviada'
+                    : 'Cuenta Creada — Envío Pendiente'}
+                </h3>
+                <p className="text-xs text-text-secondary font-light leading-relaxed">
+                  {approvedCredentials.welcomeEmailSent
+                    ? 'El profesional recibió un correo con un enlace seguro (válido por 1 hora) para crear su propia contraseña e ingresar directo a su agenda.'
+                    : 'La cuenta fue creada correctamente, pero ocurrió un inconveniente al enviar el correo de activación. Puedes reintentar ahora mismo.'}
                 </p>
               </div>
 
               <div className="space-y-3 bg-black/40 border border-white/5 rounded-2xl p-4 font-mono text-[11px] text-white">
-                <div className="flex justify-between items-center py-1">
+                {approvedCredentials.name && (
+                  <div className="flex justify-between items-center py-1 gap-3">
+                    <span className="text-white/40 uppercase text-[9px] tracking-wider font-sans">Profesional:</span>
+                    <span className="truncate font-sans text-xs">{approvedCredentials.name}</span>
+                  </div>
+                )}
+                <div className={`flex justify-between items-center py-1 gap-3 ${approvedCredentials.name ? 'border-t border-white/5' : ''}`}>
                   <span className="text-white/40 uppercase text-[9px] tracking-wider font-sans">Email:</span>
-                  <span className="select-all">{approvedCredentials.email}</span>
+                  <span className="select-all truncate">{approvedCredentials.email}</span>
                 </div>
-                <div className="flex justify-between items-center py-1 border-t border-white/5">
-                  <span className="text-white/40 uppercase text-[9px] tracking-wider font-sans">Contraseña:</span>
-                  <span className="text-gold select-all font-bold">{approvedCredentials.tempPass}</span>
+                <div className="flex justify-between items-center py-1 border-t border-white/5 gap-3">
+                  <span className="text-white/40 uppercase text-[9px] tracking-wider font-sans">Estado:</span>
+                  <span
+                    className={`font-sans text-[10px] font-bold uppercase tracking-wider ${
+                      approvedCredentials.welcomeEmailSent ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  >
+                    {approvedCredentials.welcomeEmailSent ? 'Correo enviado' : 'Pendiente de reenvío'}
+                  </span>
                 </div>
               </div>
 
+              {approvedCredentials.welcomeEmailError && !approvedCredentials.welcomeEmailSent && (
+                <div className="bg-red-500/10 border border-red-500/30 rounded-2xl p-3 text-[11px] text-red-300 leading-relaxed">
+                  {approvedCredentials.welcomeEmailError}
+                </div>
+              )}
+
               <button
-                onClick={() => {
-                  const text = `Credenciales Santuario de Bienestar\nEmail: ${approvedCredentials.email}\nContraseña Temporal: ${approvedCredentials.tempPass}\nNota: Al ingresar por primera vez, el sistema te solicitará cambiar esta contraseña por seguridad.`;
-                  
-                  try {
-                    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-                      navigator.clipboard.writeText(text);
-                      triggerNotification('Credenciales copiadas al portapapeles.');
-                    } else {
-                      const textArea = document.createElement('textarea');
-                      textArea.value = text;
-                      textArea.style.top = '0';
-                      textArea.style.left = '0';
-                      textArea.style.position = 'fixed';
-                      document.body.appendChild(textArea);
-                      textArea.focus();
-                      textArea.select();
-                      document.execCommand('copy');
-                      document.body.removeChild(textArea);
-                      triggerNotification('Credenciales copiadas al portapapeles.');
-                    }
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 2000);
-                  } catch (err) {
-                    console.error('Error copying text:', err);
-                    triggerNotification('No se pudo copiar automáticamente. Por favor copia manualmente.');
-                  }
-                }}
-                className="w-full py-3.5 rounded-full bg-gold hover:bg-gold/90 text-black font-bold uppercase tracking-widest text-[9px] transition-colors cursor-pointer flex items-center justify-center space-x-2 shadow-lg shadow-gold/5"
+                type="button"
+                disabled={
+                  resendingInviteId === (approvedCredentials.specialistId || approvedCredentials.email)
+                }
+                onClick={() =>
+                  handleResendStaffWelcomeEmail({
+                    specialistId: approvedCredentials.specialistId,
+                    email: approvedCredentials.email,
+                    name: approvedCredentials.name
+                  })
+                }
+                className={`w-full py-3.5 rounded-full font-bold uppercase tracking-widest text-[9px] transition-colors cursor-pointer flex items-center justify-center space-x-2 disabled:opacity-50 ${
+                  approvedCredentials.welcomeEmailSent
+                    ? 'bg-white/5 hover:bg-white/10 text-gold border border-gold/25'
+                    : 'bg-gold hover:bg-gold/90 text-black shadow-lg shadow-gold/5'
+                }`}
               >
-                <span>{copied ? '¡Copiado!' : 'Copiar Datos'}</span>
+                <Mail size={13} />
+                <span>
+                  {resendingInviteId === (approvedCredentials.specialistId || approvedCredentials.email)
+                    ? 'Reenviando...'
+                    : 'Reenviar Correo de Activación'}
+                </span>
               </button>
 
               <button
+                type="button"
                 onClick={() => setApprovedCredentials(null)}
                 className="w-full py-3 text-center text-xs text-white/50 hover:text-white transition-colors cursor-pointer"
               >

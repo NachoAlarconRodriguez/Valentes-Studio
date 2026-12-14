@@ -1,3 +1,5 @@
+import { randomBytes } from 'crypto';
+
 export interface BrandConfig {
   key: 'barberia' | 'peluqueria' | 'terapias' | 'default';
   name: string;
@@ -422,3 +424,95 @@ export async function sendPasswordResetEmail({
     htmlContent
   });
 }
+
+export function generateSecureRandomPassword(): string {
+  return randomBytes(24).toString('base64url');
+}
+
+export function resolveWelcomeTargetForCategory(
+  primaryCategory?: string | null,
+  req?: Request
+): { origin: string; brand: BrandConfig } {
+  const brand = getBrand(primaryCategory || 'barberia');
+
+  if (process.env.NODE_ENV !== 'production' && req) {
+    const safeFromReq = resolveSafeOrigin(req);
+    if (safeFromReq.origin.includes('localhost') || safeFromReq.origin.includes('127.0.0.1')) {
+      return { origin: safeFromReq.origin, brand };
+    }
+  }
+
+  return {
+    origin: brand.domain,
+    brand
+  };
+}
+
+const AGENDA_DISPLAY_NAMES: Record<string, string> = {
+  barberia: 'Barbería',
+  peluqueria: 'Peluquería',
+  terapias: 'Terapias Holísticas'
+};
+
+export async function sendStaffWelcomeEmail({
+  email,
+  recipientName,
+  role,
+  assignedAgendas,
+  activationLink,
+  brand = DEFAULT_BRAND
+}: {
+  email: string;
+  recipientName: string;
+  role?: string;
+  assignedAgendas?: string[];
+  activationLink: string;
+  brand?: BrandConfig;
+}) {
+  const agendasText =
+    Array.isArray(assignedAgendas) && assignedAgendas.length > 0
+      ? assignedAgendas.map((ag) => AGENDA_DISPLAY_NAMES[ag] || ag).join(' · ')
+      : 'Agenda Asignada';
+
+  const subject = `Bienvenido a ${brand.name} — Activa tu acceso al Panel`;
+  const title = '¡Bienvenido al Equipo!';
+  const subtitle = 'Activación de Cuenta de Staff';
+  const bodyContentHtml = `<p>Hola, <strong>${recipientName}</strong>.</p>
+      <p>Tu cuenta de acceso a la Consola de Control de <strong>${brand.name}</strong> ya ha sido habilitada.</p>
+      <p>Haz clic en el botón a continuación para crear tu contraseña personal e ingresar directamente a tu agenda. Este enlace expira en <strong>1 hora</strong> y es de un solo uso.</p>
+      <p style="font-size: 13px; color: #999999;">Si el enlace vence antes de abrirlo, puedes generar uno nuevo en cualquier momento desde la opción <strong>"¿Olvidaste tu contraseña?"</strong> en el panel de acceso.</p>`;
+
+  const detailsHtml = `
+      <div class="details-title">Datos de tu Cuenta</div>
+      <div class="details-row">
+        <div class="details-label">Correo de acceso</div>
+        <div class="details-value">${email}</div>
+      </div>
+      <div class="details-row">
+        <div class="details-label">Rol</div>
+        <div class="details-value">${role || 'Profesional'}</div>
+      </div>
+      <div class="details-row">
+        <div class="details-label">Agendas asignadas</div>
+        <div class="details-value">${agendasText}</div>
+      </div>
+    `;
+
+  const htmlContent = generateEmailHtml({
+    brand,
+    title,
+    subtitle,
+    bodyContentHtml,
+    detailsHtml,
+    buttonText: 'Activar Cuenta y Crear Contraseña',
+    buttonUrl: activationLink
+  });
+
+  return sendBrevoEmail({
+    sender: { name: brand.name, email: brand.senderEmail },
+    to: [{ email, name: recipientName }],
+    subject,
+    htmlContent
+  });
+}
+

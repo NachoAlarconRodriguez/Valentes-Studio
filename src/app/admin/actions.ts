@@ -2,6 +2,11 @@
 
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
+import {
+  generateSecureRandomPassword,
+  resolveWelcomeTargetForCategory,
+  sendStaffWelcomeEmail
+} from '@/lib/email';
 
 export async function uploadImageAction(formData: FormData): Promise<string> {
   const file = formData.get('file') as File;
@@ -88,7 +93,13 @@ export async function addSpecialistAction(
     createAuthUser?: boolean;
     accessRequestId?: number | string;
   }
-): Promise<{ id: string; tempPassword: string | null; updatedServiceIds: string[] }> {
+): Promise<{
+  id: string;
+  tempPassword: string | null;
+  welcomeEmailSent: boolean;
+  welcomeEmailError?: string;
+  updatedServiceIds: string[];
+}> {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
@@ -111,19 +122,18 @@ export async function addSpecialistAction(
       : [category || 'barberia'];
 
   // 1. Create or update Auth user without affecting Admin session
-  let tempPassword: string | null = null;
   let newlyCreatedAuthUserId: string | null = null;
   const shouldCreateAuth = options?.createAuthUser !== false && specialist.canAccessAdmin !== false && Boolean(cleanEmail);
 
   if (shouldCreateAuth) {
-    tempPassword = 'Valentes2026!';
+    const internalPassword = generateSecureRandomPassword();
     const nameParts = cleanName.split(/\s+/);
     const firstName = nameParts[0] || cleanName;
     const lastName = nameParts.slice(1).join(' ') || '';
 
     const { data: createdAuth, error: createAuthErr } = await supabase.auth.admin.createUser({
       email: cleanEmail,
-      password: tempPassword,
+      password: internalPassword,
       email_confirm: true,
       user_metadata: {
         require_password_change: true,
@@ -135,11 +145,14 @@ export async function addSpecialistAction(
     if (createAuthErr) {
       const errMsgLower = (createAuthErr.message || '').toLowerCase();
       if (errMsgLower.includes('already') || errMsgLower.includes('registered') || errMsgLower.includes('exists') || (createAuthErr as any).status === 422) {
-        const { data: usersList } = await supabase.auth.admin.listUsers();
+        const { data: usersList } = await supabase.auth.admin.listUsers({
+          page: 1,
+          perPage: 1000
+        });
         const existingAuthUser = usersList?.users?.find((u) => u.email?.toLowerCase() === cleanEmail);
         if (existingAuthUser) {
           await supabase.auth.admin.updateUserById(existingAuthUser.id, {
-            password: tempPassword,
+            password: internalPassword,
             email_confirm: true,
             user_metadata: {
               ...(existingAuthUser.user_metadata || {}),
@@ -296,7 +309,44 @@ export async function addSpecialistAction(
       .eq('id', options.accessRequestId);
   }
 
-  return { id, tempPassword, updatedServiceIds };
+  let welcomeEmailSent = false;
+  let welcomeEmailError: string | undefined;
+  if (shouldCreateAuth) {
+    try {
+      const primaryAgenda = assignedAgendas[0] || category || 'barberia';
+      const { origin, brand } = resolveWelcomeTargetForCategory(primaryAgenda);
+
+      const { data: linkData, error: linkError } = await supabase.auth.admin.generateLink({
+        type: 'recovery',
+        email: cleanEmail,
+        options: {
+          redirectTo: `${origin}/admin`
+        }
+      });
+
+      const tokenHash = !linkError ? linkData?.properties?.hashed_token : null;
+      if (tokenHash) {
+        const activationLink = `${origin}/admin?recovery_token=${encodeURIComponent(tokenHash)}&mode=welcome`;
+        await sendStaffWelcomeEmail({
+          email: cleanEmail,
+          recipientName: cleanName,
+          role: specialist.role || 'Profesional',
+          assignedAgendas,
+          activationLink,
+          brand
+        });
+        welcomeEmailSent = true;
+      } else {
+        welcomeEmailError = linkError?.message || 'No se pudo generar el enlace de activación.';
+      }
+    } catch (emailErr: unknown) {
+      welcomeEmailError =
+        emailErr instanceof Error ? emailErr.message : 'Error al enviar el correo de bienvenida.';
+      console.error('[addSpecialistAction] Error enviando correo de bienvenida:', emailErr);
+    }
+  }
+
+  return { id, tempPassword: null, welcomeEmailSent, welcomeEmailError, updatedServiceIds };
 }
 
 export async function updateSpecialistAction(specialistId: string, payload: any): Promise<void> {

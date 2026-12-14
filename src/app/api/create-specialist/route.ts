@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import {
+  generateSecureRandomPassword,
+  resolveWelcomeTargetForCategory,
+  sendStaffWelcomeEmail
+} from '@/lib/email';
 
 const cleanText = (str: string): string => {
   if (!str) return '';
@@ -116,19 +121,18 @@ export async function POST(request: Request) {
     }
 
     // 2. Crear o actualizar cuenta en Supabase Auth (usando Admin API para NO cerrar sesión del Admin)
-    let tempPassword: string | null = null;
     let newlyCreatedAuthUserId: string | null = null;
     const shouldCreateAuth = createAuthUser !== false && specialist.canAccessAdmin !== false;
 
     if (shouldCreateAuth) {
-      tempPassword = body.tempPassword ? String(body.tempPassword) : 'Valentes2026!';
+      const internalPassword = body.tempPassword ? String(body.tempPassword) : generateSecureRandomPassword();
       const nameParts = cleanName.split(/\s+/);
       const firstName = nameParts[0] || cleanName;
       const lastName = nameParts.slice(1).join(' ') || '';
 
       const { data: createdAuth, error: createAuthErr } = await supabase.auth.admin.createUser({
         email: cleanEmail,
-        password: tempPassword,
+        password: internalPassword,
         email_confirm: true,
         user_metadata: {
           require_password_change: true,
@@ -146,7 +150,7 @@ export async function POST(request: Request) {
           (createAuthErr as any).status === 422;
 
         if (isAlreadyRegistered) {
-          // Buscar el usuario existente en Auth y actualizar su contraseña temporal
+          // Buscar el usuario existente en Auth y actualizar sus metadatos
           const { data: usersList, error: listErr } = await supabase.auth.admin.listUsers({
             page: 1,
             perPage: 1000
@@ -159,7 +163,7 @@ export async function POST(request: Request) {
             const { error: updateAuthErr } = await supabase.auth.admin.updateUserById(
               existingAuthUser.id,
               {
-                password: tempPassword,
+                password: internalPassword,
                 email_confirm: true,
                 user_metadata: {
                   ...(existingAuthUser.user_metadata || {}),
@@ -393,10 +397,56 @@ export async function POST(request: Request) {
       }
     }
 
+    // 7. Si tiene acceso al panel, generar token de activación y enviar correo de bienvenida vía Brevo
+    let welcomeEmailSent = false;
+    let welcomeEmailError: string | null = null;
+    if (shouldCreateAuth) {
+      try {
+        const primaryAgenda = assignedAgendas[0] || category || 'barberia';
+        const { origin, brand } = resolveWelcomeTargetForCategory(primaryAgenda, request);
+
+        const { data: linkData, error: linkError } = await supabase.auth.admin.generateLink({
+          type: 'recovery',
+          email: cleanEmail,
+          options: {
+            redirectTo: `${origin}/admin`
+          }
+        });
+
+        if (linkError) {
+          welcomeEmailError = `No se pudo generar el enlace de activación: ${linkError.message}`;
+          console.error('[create-specialist] Error generando enlace de bienvenida:', linkError.message);
+        } else {
+          const tokenHash = linkData?.properties?.hashed_token;
+          if (!tokenHash) {
+            welcomeEmailError = 'Supabase no devolvió el token de activación.';
+            console.error('[create-specialist] Falta hashed_token en generateLink');
+          } else {
+            const activationLink = `${origin}/admin?recovery_token=${encodeURIComponent(tokenHash)}&mode=welcome`;
+            await sendStaffWelcomeEmail({
+              email: cleanEmail,
+              recipientName: cleanName,
+              role: specialist.role || 'Profesional',
+              assignedAgendas,
+              activationLink,
+              brand
+            });
+            welcomeEmailSent = true;
+          }
+        }
+      } catch (emailErr: unknown) {
+        welcomeEmailError =
+          emailErr instanceof Error ? emailErr.message : 'Error al enviar el correo de bienvenida.';
+        console.error('[create-specialist] Error enviando correo de bienvenida:', emailErr);
+      }
+    }
+
     return NextResponse.json({
       success: true,
       id: finalId,
-      tempPassword,
+      tempPassword: null,
+      welcomeEmailSent,
+      welcomeEmailError,
       updatedServiceIds
     });
   } catch (error: any) {
