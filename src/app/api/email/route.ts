@@ -1,5 +1,12 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
+import {
+  DEFAULT_BRAND,
+  getBrand,
+  generateEmailHtml,
+  sendBrevoEmail,
+  sendPasswordResetEmail
+} from '@/lib/email';
 
 async function getAdminRecipients() {
   const adminEmailEnv = process.env.ADMIN_EMAIL;
@@ -42,309 +49,6 @@ async function getAdminRecipients() {
   }
 
   return emailsList;
-}
-
-interface BrandConfig {
-  name: string;
-  senderEmail: string;
-  domain: string;
-  logoUrl: string;
-  color: string;
-  accentColor: string;
-  description: string;
-}
-
-const BRAND_CONFIGS: Record<string, BrandConfig> = {
-  barberia: {
-    name: 'Valentes Barber Studio',
-    senderEmail: 'contacto@valentes.cl',
-    domain: 'https://www.valentes.cl',
-    logoUrl: 'https://www.valentes.cl/hands-logo-v4.png',
-    color: '#D48C37', // Dorado Cálido
-    accentColor: '#CD7F32',
-    description: 'Santuario de Barbería Tradicional'
-  },
-  peluqueria: {
-    name: 'Alma Bela Studio',
-    senderEmail: 'contacto@almabela.cl',
-    domain: 'https://www.almabela.cl',
-    logoUrl: 'https://www.almabela.cl/peluqueria-logo-v6.png',
-    color: '#C5A059', // Dorado Brillante
-    accentColor: '#CD7F32',
-    description: 'Peluquería de Autor'
-  },
-  terapias: {
-    name: 'Jefferson Leonardo Terapias Holísticas',
-    senderEmail: 'contacto@jeffersonlopes.cl',
-    domain: 'https://www.jeffersonlopes.cl',
-    logoUrl: 'https://www.jeffersonlopes.cl/terapias-logo-v11.png',
-    color: '#E2E0D8', // Platino/Plata
-    accentColor: '#9CA3AF',
-    description: 'Terapias Holísticas'
-  }
-};
-
-const DEFAULT_BRAND: BrandConfig = {
-  name: 'Santuario de Bienestar',
-  senderEmail: 'contacto@valentes.cl',
-  domain: 'https://www.valentes.cl',
-  logoUrl: 'https://www.valentes.cl/hands-logo-v4.png',
-  color: '#C5A059',
-  accentColor: '#CD7F32',
-  description: 'Santuario de Bienestar'
-};
-
-function getBrand(category: string): BrandConfig {
-  return BRAND_CONFIGS[category] || DEFAULT_BRAND;
-}
-
-function generateEmailHtml({
-  brand,
-  title,
-  subtitle,
-  bodyContentHtml,
-  detailsHtml = '',
-  buttonText = '',
-  buttonUrl = ''
-}: {
-  brand: BrandConfig;
-  title: string;
-  subtitle: string;
-  bodyContentHtml: string;
-  detailsHtml?: string;
-  buttonText?: string;
-  buttonUrl?: string;
-}) {
-  return `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title}</title>
-  <style>
-    body {
-      margin: 0;
-      padding: 0;
-      background-color: #070707;
-      color: #e5e5e5;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      -webkit-font-smoothing: antialiased;
-    }
-    .wrapper {
-      width: 100%;
-      background-color: #070707;
-      padding: 40px 0;
-    }
-    .container {
-      max-width: 600px;
-      margin: 0 auto;
-      background-color: #0a0a0a;
-      border: 1px solid #1a1a1a;
-      border-radius: 16px;
-      overflow: hidden;
-      box-shadow: 0 10px 40px rgba(0, 0, 0, 0.85);
-    }
-    .header {
-      background-color: #000000;
-      padding: 40px 20px;
-      text-align: center;
-      border-bottom: 1px solid #111111;
-    }
-    .logo {
-      height: 70px;
-      width: auto;
-      margin-bottom: 15px;
-      display: inline-block;
-    }
-    .brand-name {
-      font-size: 18px;
-      font-weight: 700;
-      letter-spacing: 0.25em;
-      color: ${brand.color};
-      text-transform: uppercase;
-      margin-top: 5px;
-    }
-    .brand-desc {
-      font-size: 8px;
-      letter-spacing: 0.35em;
-      color: #888888;
-      text-transform: uppercase;
-      margin-top: 5px;
-    }
-    .content {
-      padding: 40px 30px;
-    }
-    .title {
-      font-size: 24px;
-      font-weight: 600;
-      color: #ffffff;
-      margin-top: 0;
-      margin-bottom: 8px;
-      letter-spacing: 0.02em;
-    }
-    .subtitle {
-      font-size: 11px;
-      color: ${brand.color};
-      text-transform: uppercase;
-      letter-spacing: 0.15em;
-      margin-bottom: 30px;
-      font-weight: 600;
-    }
-    .body-text {
-      font-size: 15px;
-      line-height: 1.6;
-      color: #cccccc;
-      margin-bottom: 30px;
-    }
-    .details-box {
-      background-color: #111111;
-      border: 1px solid #1f1f1f;
-      border-radius: 12px;
-      padding: 22px;
-      margin-bottom: 30px;
-    }
-    .details-title {
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.15em;
-      color: ${brand.color};
-      font-weight: 700;
-      margin-bottom: 15px;
-      border-bottom: 1px solid #1f1f1f;
-      pb: 8px;
-    }
-    .details-row {
-      padding: 10px 0;
-      border-bottom: 1px solid #1a1a1a;
-      display: table;
-      width: 100%;
-    }
-    .details-row:last-child {
-      border-bottom: none;
-    }
-    .details-label {
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.1em;
-      color: #888888;
-      display: table-cell;
-      width: 40%;
-      text-align: left;
-    }
-    .details-value {
-      font-size: 13px;
-      font-weight: 600;
-      color: #ffffff;
-      display: table-cell;
-      width: 60%;
-      text-align: right;
-    }
-    .btn-container {
-      text-align: center;
-      margin: 30px 0;
-    }
-    .btn {
-      display: inline-block;
-      padding: 15px 36px;
-      background-color: ${brand.color};
-      color: #000000 !important;
-      text-decoration: none;
-      font-weight: 700;
-      font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.15em;
-      border-radius: 50px;
-      box-shadow: 0 4px 15px rgba(0, 0, 0, 0.4);
-    }
-    .footer {
-      background-color: #000000;
-      padding: 30px 20px;
-      text-align: center;
-      border-top: 1px solid #111111;
-      font-size: 11px;
-      color: #666666;
-      line-height: 1.6;
-    }
-    .footer-links {
-      margin-top: 15px;
-    }
-    .footer-links a {
-      color: #888888;
-      text-decoration: none;
-      margin: 0 10px;
-    }
-    .footer-links a:hover {
-      color: #ffffff;
-    }
-  </style>
-</head>
-<body>
-  <div class="wrapper">
-    <div class="container">
-      <div class="header">
-        <img class="logo" src="${brand.logoUrl}" alt="${brand.name} Logo">
-        <div class="brand-name">${brand.name}</div>
-        <div class="brand-desc">${brand.description}</div>
-      </div>
-      <div class="content">
-        <div class="title">${title}</div>
-        <div class="subtitle">${subtitle}</div>
-        <div class="body-text">${bodyContentHtml}</div>
-        
-        ${detailsHtml ? `
-        <div class="details-box">
-          ${detailsHtml}
-        </div>
-        ` : ''}
-
-        ${buttonText && buttonUrl ? `
-        <div class="btn-container">
-          <a class="btn" href="${buttonUrl}">${buttonText}</a>
-        </div>
-        ` : ''}
-      </div>
-      <div class="footer">
-        © ${new Date().getFullYear()} ${brand.name}. Todos los derechos reservados.
-        <br>
-        Si tienes dudas o necesitas reagendar, contáctanos directamente.
-        <div class="footer-links">
-          <a href="${brand.domain}">Sitio Web</a> | 
-          <a href="${brand.domain}/contacto">Contacto</a>
-        </div>
-      </div>
-    </div>
-  </div>
-</body>
-</html>`;
-}
-
-async function sendBrevoEmail(payload: {
-  sender: { name: string; email: string };
-  to: { email: string; name?: string }[];
-  subject: string;
-  htmlContent: string;
-}) {
-  const apiKey = process.env.BREVO_API_KEY;
-  if (!apiKey) {
-    throw new Error('BREVO_API_KEY no está configurado en .env.local');
-  }
-
-  const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-    method: 'POST',
-    headers: {
-      'accept': 'application/json',
-      'api-key': apiKey,
-      'content-type': 'application/json'
-    },
-    body: JSON.stringify(payload)
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Error en la llamada a Brevo API: ${response.status} - ${errorText}`);
-  }
-
-  return response.json();
 }
 
 export async function POST(req: Request) {
@@ -815,31 +519,17 @@ export async function POST(req: Request) {
 
     // 6. PASSWORD RESET FLOW
     if (type === 'password_reset') {
-      const { email, resetLink } = data;
-      const brand = DEFAULT_BRAND;
+      const { email, resetLink, category, recipientName } = data || {};
+      if (!email || !resetLink) {
+        return NextResponse.json({ error: 'Faltan parámetros requeridos (email, resetLink)' }, { status: 400 });
+      }
+      const brand = category ? getBrand(category) : DEFAULT_BRAND;
 
-      const subject = `Recuperación de Contraseña - ${brand.name}`;
-      const title = 'Restablecer tu Contraseña';
-      const subtitle = 'Consola de Control';
-      const bodyContentHtml = `<p>Hola.</p>
-      <p>Hemos recibido una solicitud para restablecer la contraseña de tu cuenta de acceso a la Consola de Control de <strong>${brand.name}</strong>.</p>
-      <p>Si no realizaste esta solicitud, puedes ignorar este correo de forma segura. Tu contraseña actual seguirá siendo válida.</p>
-      <p>Para restablecer tu contraseña, haz clic en el botón a continuación. Este enlace expira en 24 horas.</p>`;
-
-      const htmlContent = generateEmailHtml({
-        brand,
-        title,
-        subtitle,
-        bodyContentHtml,
-        buttonText: 'Restablecer Contraseña',
-        buttonUrl: resetLink
-      });
-
-      const res = await sendBrevoEmail({
-        sender: { name: brand.name, email: brand.senderEmail },
-        to: [{ email: email }],
-        subject,
-        htmlContent
+      const res = await sendPasswordResetEmail({
+        email,
+        recipientName,
+        resetLink,
+        brand
       });
 
       return NextResponse.json({ success: true, res });

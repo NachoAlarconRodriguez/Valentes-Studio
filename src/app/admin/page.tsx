@@ -1002,6 +1002,18 @@ export default function AdminPage() {
   const [authView, setAuthView] = useState<'login' | 'reset_password' | 'request_access'>('login');
   const [showPassword, setShowPassword] = useState(false);
   const [resetEmail, setResetEmail] = useState('');
+
+  // Password Recovery Flow State (?recovery_token=... or PASSWORD_RECOVERY event)
+  const [recoveryToken, setRecoveryToken] = useState<string | null>(null);
+  const [isRecoveryMode, setIsRecoveryMode] = useState(false);
+  const [recoverySessionVerified, setRecoverySessionVerified] = useState(false);
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState('');
+  const [recoveryConfirmPassword, setRecoveryConfirmPassword] = useState('');
+  const [showRecoveryPassword, setShowRecoveryPassword] = useState(false);
+  const [showRecoveryConfirmPassword, setShowRecoveryConfirmPassword] = useState(false);
+  const [recoveryLoading, setRecoveryLoading] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [recoveryTokenInvalid, setRecoveryTokenInvalid] = useState(false);
   
   // Request access state
   const [reqFirstName, setReqFirstName] = useState('');
@@ -1332,71 +1344,118 @@ export default function AdminPage() {
     }
   }, [editingAsset?.page, editingAsset?.key, editingAsset?.itemId, editingAsset?.currentValue]);
 
+  const hydrateSpecialistFromEmail = async (
+    email: string | null | undefined,
+    options?: { skipRequirePasswordChangeCheck?: boolean; userMetadata?: Record<string, any> }
+  ): Promise<{ ok: boolean; name?: string }> => {
+    if (!options?.skipRequirePasswordChangeCheck && options?.userMetadata?.require_password_change === true) {
+      setRequirePasswordChange(true);
+    }
+
+    // Consultar directamente la tabla de especialistas en Supabase para tener el estado verificado
+    const { data: dbSpec } = await supabase
+      .from('specialists')
+      .select('*')
+      .ilike('email', email || '')
+      .maybeSingle();
+
+    if (dbSpec && dbSpec.is_active !== false) {
+      // Verificar si el acceso al panel administrativo está bloqueado para este profesional
+      if (dbSpec.can_access_admin === false) {
+        await supabase.auth.signOut();
+        setCurrentUser(null);
+        setIsLoggedIn(false);
+        triggerNotification('Acceso denegado: El acceso a la administración ha sido bloqueado para tu cuenta.');
+        return { ok: false };
+      }
+      const userWithPhone = {
+        id: dbSpec.id,
+        name: dbSpec.name,
+        role: dbSpec.role,
+        specialty: dbSpec.specialty,
+        bio: dbSpec.bio || '',
+        avatar: dbSpec.avatar || (dbSpec.name ? dbSpec.name.substring(0, 2).toUpperCase() : 'AD'),
+        email: dbSpec.email,
+        profileType: dbSpec.profile_type,
+        assignedAgendas: dbSpec.assigned_agendas || ['barberia', 'peluqueria', 'terapias'],
+        imageUrl: dbSpec.image_url,
+        phone: dbSpec.phone || undefined,
+        canBlockSchedule: dbSpec.can_block_schedule !== false
+      };
+      setCurrentUser(userWithPhone);
+      if (userWithPhone.assignedAgendas && userWithPhone.assignedAgendas.length > 0) {
+        setActiveBusinessTab(userWithPhone.assignedAgendas[0]);
+      }
+      setIsLoggedIn((prevLoggedIn) => {
+        if (!prevLoggedIn) {
+          if (userWithPhone.profileType !== 'admin') {
+            setActiveTab('agenda');
+          } else {
+            setActiveTab('dashboard');
+          }
+        }
+        return true;
+      });
+      if (userWithPhone.profileType === 'admin') {
+        fetchPendingRequests();
+      }
+      return { ok: true, name: dbSpec.name };
+    }
+
+    // Usuario no encontrado en la lista de profesionales o inactivo -> Denegar acceso y cerrar sesión
+    await supabase.auth.signOut();
+    setCurrentUser(null);
+    setIsLoggedIn(false);
+    return { ok: false };
+  };
+
+  // Detect password recovery token in URL (?recovery_token=...) or Supabase PASSWORD_RECOVERY event
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const tokenFromUrl = params.get('recovery_token');
+      if (tokenFromUrl) {
+        setRecoveryToken(tokenFromUrl);
+        setIsRecoveryMode(true);
+        setRecoverySessionVerified(false);
+        setRecoveryTokenInvalid(false);
+        setRecoveryError(null);
+        setAuthLoading(false);
+      }
+    }
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event: string) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsRecoveryMode(true);
+        setRecoverySessionVerified(true);
+        setRecoveryTokenInvalid(false);
+        setRecoveryError(null);
+        setAuthLoading(false);
+      }
+    });
+
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, []);
+
   // Check active session on mount
   useEffect(() => {
     const checkSession = async () => {
+      if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('recovery_token')) {
+        setAuthLoading(false);
+        return;
+      }
+      if (isRecoveryMode) {
+        setAuthLoading(false);
+        return;
+      }
       try {
         const { data: { session } } = await supabase.auth.getSession();
         if (session?.user) {
-          const email = session.user.email;
-          
-          if (session.user.user_metadata?.require_password_change === true) {
-            setRequirePasswordChange(true);
-          }
-
-          // Consultar directamente la tabla de especialistas en Supabase para tener el estado verificado
-          const { data: dbSpec } = await supabase
-            .from('specialists')
-            .select('*')
-            .ilike('email', email || '')
-            .maybeSingle();
-
-          if (dbSpec && dbSpec.is_active !== false) {
-            // Verificar si el acceso al panel administrativo está bloqueado para este profesional
-            if (dbSpec.can_access_admin === false) {
-              await supabase.auth.signOut();
-              setCurrentUser(null);
-              setIsLoggedIn(false);
-              triggerNotification('Acceso denegado: El acceso a la administración ha sido bloqueado para tu cuenta.');
-              return;
-            }
-            const userWithPhone = {
-              id: dbSpec.id,
-              name: dbSpec.name,
-              role: dbSpec.role,
-              specialty: dbSpec.specialty,
-              bio: dbSpec.bio || '',
-              avatar: dbSpec.avatar || (dbSpec.name ? dbSpec.name.substring(0, 2).toUpperCase() : 'AD'),
-              email: dbSpec.email,
-              profileType: dbSpec.profile_type,
-              assignedAgendas: dbSpec.assigned_agendas || ['barberia', 'peluqueria', 'terapias'],
-              imageUrl: dbSpec.image_url,
-              phone: dbSpec.phone || undefined,
-              canBlockSchedule: dbSpec.can_block_schedule !== false
-            };
-            setCurrentUser(userWithPhone);
-            if (userWithPhone.assignedAgendas && userWithPhone.assignedAgendas.length > 0) {
-              setActiveBusinessTab(userWithPhone.assignedAgendas[0]);
-            }
-            setIsLoggedIn((prevLoggedIn) => {
-              if (!prevLoggedIn) {
-                if (userWithPhone.profileType !== 'admin') {
-                  setActiveTab('agenda');
-                } else {
-                  setActiveTab('dashboard');
-                }
-              }
-              return true;
-            });
-            if (userWithPhone.profileType === 'admin') {
-              fetchPendingRequests();
-            }
-          } else {
-            // Usuario no encontrado en la lista de profesionales o inactivo -> Denegar acceso y cerrar sesión
-            await supabase.auth.signOut();
-            setCurrentUser(null);
-            setIsLoggedIn(false);
-          }
+          await hydrateSpecialistFromEmail(session.user.email, {
+            userMetadata: session.user.user_metadata
+          });
         }
       } catch (err) {
         console.error('Error checking auth session:', err);
@@ -1406,7 +1465,7 @@ export default function AdminPage() {
     };
 
     checkSession();
-  }, [servicesData]);
+  }, [servicesData, isRecoveryMode]);
 
   const translateAuthError = (msg: string): string => {
     const lower = msg.toLowerCase();
@@ -1538,8 +1597,8 @@ export default function AdminPage() {
   };
 
   const handleResetPassword = async () => {
-    if (!resetEmail) {
-      triggerNotification('Por favor, ingresa tu correo electrónico.');
+    if (!resetEmail || !resetEmail.trim().includes('@')) {
+      triggerNotification('Por favor, ingresa un correo electrónico válido.');
       return;
     }
     try {
@@ -1557,13 +1616,121 @@ export default function AdminPage() {
       if (!res.ok) {
         triggerNotification(`Error: ${data.error || 'No se pudo enviar el correo de recuperación.'}`);
       } else {
-        triggerNotification('Enlace de recuperación enviado a tu correo.');
+        triggerNotification(
+          data.message ||
+            'Si el correo está registrado y habilitado, recibirás un enlace de recuperación en los próximos minutos.'
+        );
+        setResetEmail('');
         setAuthView('login');
       }
     } catch (err) {
       triggerNotification('Error al conectar con el servidor.');
     } finally {
       setAuthLoading(false);
+    }
+  };
+
+  const exitRecoveryMode = async (targetView: 'login' | 'reset_password' = 'login') => {
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/admin');
+    }
+    if (recoverySessionVerified) {
+      await supabase.auth.signOut().catch(() => {});
+      setCurrentUser(null);
+      setIsLoggedIn(false);
+    }
+    setRecoveryToken(null);
+    setRecoverySessionVerified(false);
+    setRecoveryNewPassword('');
+    setRecoveryConfirmPassword('');
+    setRecoveryError(null);
+    setRecoveryTokenInvalid(false);
+    setIsRecoveryMode(false);
+    setAuthView(targetView);
+  };
+
+  const handleCompletePasswordRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRecoveryError(null);
+
+    if (!recoveryNewPassword || recoveryNewPassword.length < 6) {
+      setRecoveryError('La contraseña debe tener al menos 6 caracteres.');
+      return;
+    }
+    if (recoveryNewPassword !== recoveryConfirmPassword) {
+      setRecoveryError('Las contraseñas no coinciden.');
+      return;
+    }
+
+    try {
+      setRecoveryLoading(true);
+
+      // 1. Verify one-time token_hash only once (if already verified on a previous retry, skip)
+      if (!recoverySessionVerified) {
+        if (!recoveryToken) {
+          setRecoveryTokenInvalid(true);
+          setRecoveryError('El enlace de recuperación no es válido o ya expiró. Solicita uno nuevo.');
+          return;
+        }
+
+        const { error: otpError } = await supabase.auth.verifyOtp({
+          token_hash: recoveryToken,
+          type: 'recovery'
+        });
+
+        if (otpError) {
+          console.error('Error verificando token de recuperación:', otpError);
+          setRecoveryTokenInvalid(true);
+          setRecoveryError('Este enlace de recuperación expiró o ya fue utilizado. Solicita uno nuevo.');
+          return;
+        }
+
+        setRecoverySessionVerified(true);
+      }
+
+      // 2. Update password without requiring the previous password
+      const { data: updatedData, error: updateErr } = await supabase.auth.updateUser({
+        password: recoveryNewPassword,
+        data: { require_password_change: false }
+      });
+
+      if (updateErr) {
+        setRecoveryError(translateAuthError(updateErr.message));
+        return;
+      }
+
+      // 3. Clean URL query params and load specialist profile directly into the panel
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', '/admin');
+      }
+
+      const resolvedUser = updatedData?.user || (await supabase.auth.getUser()).data?.user;
+      setRequirePasswordChange(false);
+
+      const hydrated = await hydrateSpecialistFromEmail(resolvedUser?.email, {
+        skipRequirePasswordChangeCheck: true
+      });
+
+      setRecoveryToken(null);
+      setRecoverySessionVerified(false);
+      setRecoveryNewPassword('');
+      setRecoveryConfirmPassword('');
+      setRecoveryError(null);
+      setRecoveryTokenInvalid(false);
+      setIsRecoveryMode(false);
+
+      if (hydrated.ok) {
+        triggerNotification(
+          `Contraseña actualizada con éxito. Bienvenido${hydrated.name ? `, ${hydrated.name}` : ''}.`
+        );
+      } else {
+        setAuthView('login');
+      }
+    } catch (err) {
+      console.error('Error completando recuperación de contraseña:', err);
+      setRecoveryError('Error al conectar con el servidor. Inténtalo nuevamente.');
+    } finally {
+      setRecoveryLoading(false);
     }
   };
 
@@ -3042,6 +3209,162 @@ export default function AdminPage() {
     );
   }
 
+  if (isRecoveryMode) {
+    return (
+      <div className="min-h-screen bg-[#070707] flex items-center justify-center p-6 relative overflow-hidden">
+        {/* Toast Notification */}
+        <AnimatePresence>
+          {notification && (() => {
+            const isError = notification.toLowerCase().includes('error') || notification.toLowerCase().includes('incorrect') || notification.toLowerCase().includes('inválid') || notification.toLowerCase().includes('falló');
+            return (
+              <motion.div
+                initial={{ opacity: 0, y: -20, x: '-50%' }}
+                animate={{ opacity: 1, y: 0, x: '-50%' }}
+                exit={{ opacity: 0, y: -20, x: '-50%' }}
+                className={`fixed top-6 left-1/2 z-50 bg-[#121212] border text-xs px-6 py-3 rounded-full shadow-2xl flex items-center space-x-2 font-medium tracking-wide backdrop-blur-md transition-all duration-300 ${
+                  isError ? 'border-red-500/40 text-red-400 shadow-[0_4px_20px_rgba(239,68,68,0.1)]' : 'border-gold/40 text-gold shadow-[0_4px_20px_rgba(198,155,60,0.1)]'
+                }`}
+              >
+                {isError ? (
+                  <AlertCircle size={14} className="text-red-400 flex-shrink-0" />
+                ) : (
+                  <Sparkles size={14} className="animate-pulse flex-shrink-0 text-gold" />
+                )}
+                <span>{notification}</span>
+              </motion.div>
+            );
+          })()}
+        </AnimatePresence>
+
+        {/* Decorative background blurs */}
+        <div className="absolute top-1/4 left-1/4 w-[400px] h-[400px] bg-gold/5 rounded-full blur-[120px] pointer-events-none" />
+        <div className="absolute bottom-1/4 right-1/4 w-[400px] h-[400px] bg-bronze/5 rounded-full blur-[120px] pointer-events-none" />
+
+        <Link href="/" className="absolute top-8 left-8 flex items-center space-x-2 text-xs uppercase tracking-widest text-white/50 hover:text-gold transition-colors z-20">
+          <ArrowLeft size={14} />
+          <span>Volver al sitio</span>
+        </Link>
+
+        {/* Recovery Card */}
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.6 }}
+          className="w-full max-w-md bg-[#121212]/75 backdrop-blur-xl border border-gold/15 rounded-[32px] p-8 md:p-10 shadow-2xl relative z-10 text-center space-y-8"
+        >
+          <div className="space-y-2">
+            <span className="text-[9px] uppercase tracking-[0.4em] text-gold font-semibold block">CONSOLA DE CONTROL</span>
+            <h1 className="font-serif text-2xl md:text-3xl font-bold tracking-[0.15em] md:tracking-[0.2em] text-white">
+              NUEVA CONTRASEÑA
+            </h1>
+            <p className="text-xs text-text-secondary font-light max-w-[300px] mx-auto leading-relaxed">
+              {recoveryTokenInvalid
+                ? 'Este enlace de recuperación expiró o ya fue utilizado.'
+                : 'Define una nueva contraseña para recuperar el acceso a tu panel.'}
+            </p>
+          </div>
+
+          {recoveryError && (
+            <div className="bg-red-500/10 border border-red-500/30 rounded-2xl p-4 text-left flex items-start space-x-3">
+              <AlertCircle size={16} className="text-red-400 flex-shrink-0 mt-0.5" />
+              <p className="text-xs text-red-300 leading-relaxed">{recoveryError}</p>
+            </div>
+          )}
+
+          {recoveryTokenInvalid ? (
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={() => exitRecoveryMode('reset_password')}
+                className="w-full py-4 rounded-full bg-gold hover:bg-gold/90 text-black font-bold uppercase tracking-widest text-xs transition-all duration-300 hover:scale-[1.02] active:scale-95 shadow-lg shadow-gold/5 flex items-center justify-center space-x-2 cursor-pointer"
+              >
+                <Mail size={14} />
+                <span>Solicitar nuevo enlace</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => exitRecoveryMode('login')}
+                className="w-full text-center text-xs text-white/50 hover:text-gold transition-colors mt-2 cursor-pointer"
+              >
+                Volver al inicio de sesión
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleCompletePasswordRecovery} className="space-y-5 text-left">
+              <div className="space-y-1">
+                <label className="block text-[9px] uppercase tracking-wider text-gold font-bold">Nueva Contraseña</label>
+                <div className="relative">
+                  <input
+                    type={showRecoveryPassword ? 'text' : 'password'}
+                    value={recoveryNewPassword}
+                    onChange={(e) => {
+                      setRecoveryNewPassword(e.target.value);
+                      if (recoveryError) setRecoveryError(null);
+                    }}
+                    className="w-full bg-black/40 border-b border-white/10 text-white py-3 pr-10 pl-2 text-sm focus:border-gold/60 focus:outline-none transition-colors"
+                    placeholder="Mínimo 6 caracteres"
+                    minLength={6}
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRecoveryPassword(!showRecoveryPassword)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-white/50 hover:text-gold transition-colors focus:outline-none cursor-pointer"
+                  >
+                    {showRecoveryPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[9px] uppercase tracking-wider text-gold font-bold">Confirmar Nueva Contraseña</label>
+                <div className="relative">
+                  <input
+                    type={showRecoveryConfirmPassword ? 'text' : 'password'}
+                    value={recoveryConfirmPassword}
+                    onChange={(e) => {
+                      setRecoveryConfirmPassword(e.target.value);
+                      if (recoveryError) setRecoveryError(null);
+                    }}
+                    className="w-full bg-black/40 border-b border-white/10 text-white py-3 pr-10 pl-2 text-sm focus:border-gold/60 focus:outline-none transition-colors"
+                    placeholder="Repite la nueva contraseña"
+                    minLength={6}
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRecoveryConfirmPassword(!showRecoveryConfirmPassword)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-white/50 hover:text-gold transition-colors focus:outline-none cursor-pointer"
+                  >
+                    {showRecoveryConfirmPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={recoveryLoading}
+                className="w-full mt-6 py-4 rounded-full bg-gold hover:bg-gold/90 text-black font-bold uppercase tracking-widest text-xs transition-all duration-300 hover:scale-[1.02] active:scale-95 shadow-lg shadow-gold/5 flex items-center justify-center space-x-2 disabled:opacity-50 cursor-pointer"
+              >
+                <CheckCircle size={14} />
+                <span>{recoveryLoading ? 'Guardando...' : 'Guardar y Entrar al Panel'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => exitRecoveryMode('login')}
+                disabled={recoveryLoading}
+                className="w-full text-center text-xs text-white/50 hover:text-gold transition-colors mt-2 cursor-pointer disabled:opacity-40"
+              >
+                Volver al inicio de sesión
+              </button>
+            </form>
+          )}
+        </motion.div>
+      </div>
+    );
+  }
+
   if (!isLoggedIn) {
     return (
       <div className="min-h-screen bg-[#070707] flex items-center justify-center p-6 relative overflow-hidden">
@@ -3162,7 +3485,13 @@ export default function AdminPage() {
           )}
 
           {authView === 'reset_password' && (
-            <div className="space-y-4 text-left animate-fadeIn">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleResetPassword();
+              }}
+              className="space-y-4 text-left animate-fadeIn"
+            >
               <div className="space-y-1">
                 <label className="block text-[9px] uppercase tracking-wider text-gold font-bold">Correo Electrónico</label>
                 <input 
@@ -3176,12 +3505,12 @@ export default function AdminPage() {
               </div>
 
               <button
-                type="button"
-                onClick={handleResetPassword}
-                className="w-full mt-4 py-4 rounded-full bg-gold hover:bg-gold/90 text-black font-bold uppercase tracking-widest text-xs transition-all duration-300 hover:scale-[1.02] active:scale-95 shadow-lg shadow-gold/5 flex items-center justify-center space-x-2"
+                type="submit"
+                disabled={authLoading}
+                className="w-full mt-4 py-4 rounded-full bg-gold hover:bg-gold/90 text-black font-bold uppercase tracking-widest text-xs transition-all duration-300 hover:scale-[1.02] active:scale-95 shadow-lg shadow-gold/5 flex items-center justify-center space-x-2 disabled:opacity-50 cursor-pointer"
               >
                 <Mail size={14} />
-                <span>Enviar enlace de recuperación</span>
+                <span>{authLoading ? 'Enviando...' : 'Enviar enlace de recuperación'}</span>
               </button>
 
               <button
@@ -3191,7 +3520,7 @@ export default function AdminPage() {
               >
                 Volver al inicio de sesión
               </button>
-            </div>
+            </form>
           )}
 
           {authView === 'request_access' && (
